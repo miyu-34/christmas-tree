@@ -1,0 +1,387 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Merry Christmas</title>
+<style>
+  html, body { margin: 0; padding: 0; height: 100%; background: #000; overflow: hidden; }
+  canvas { display: block; width: 100vw; height: 100vh; background: #000; touch-action: none; }
+  #hint {
+    position: fixed; right: 18px; bottom: 14px;
+    font: 13px/1.6 -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
+    color: rgba(255, 255, 255, .32); letter-spacing: .06em;
+    pointer-events: none; transition: opacity 1.4s ease;
+  }
+</style>
+</head>
+<body>
+<canvas id="scene"></canvas>
+<div id="hint">拖拽可旋转 · 空格暂停 · G 换配色</div>
+<script>
+(function () {
+  'use strict';
+
+  /* ================= 可以改的地方 ================= */
+  // 屏幕上显示的文字（原版第二行是作者自己用的 “647”，这里换成你想要的）
+  var TEXT_LINES = ['Merry Christmas', '祝你永远幸福  岳蕊'];
+
+  // ===== 配色：改下面这一个词就整体换色 =====
+  // 可选：'green'(绿树) / 'pink'(粉白，原版) / 'gold'(金色) / 'blue'(冰蓝) / 'custom'(自定义)
+  var THEME = 'blue';
+
+  // 想自己调色：把上面 THEME 改成 'custom'，然后改下面 5 个 #开头的颜色
+  var CUSTOM_COLORS = {
+    tree:   '#ffd6f2',   // 树
+    light:  '#ffffff',   // 树上的小灯
+    ground: '#c9d8ff',   // 地面光环
+    stars:  '#e8f0ff',   // 空中星点
+    heart:  '#ff5c9d'    // 树顶爱心
+  };
+  var THEMES = {
+    green: { tree: '#7ef7b2', light: '#ffffff', ground: '#8ef6c6', stars: '#d6fff0', heart: '#ff4d78' },
+    pink:  { tree: '#ffd6f2', light: '#ffffff', ground: '#c9d8ff', stars: '#e8f0ff', heart: '#ff5c9d' },
+    gold:  { tree: '#ffd88a', light: '#fffdf0', ground: '#ffcf9a', stars: '#fff3d0', heart: '#ff4d6a' },
+    blue:  { tree: '#a8dcff', light: '#ffffff', ground: '#b6d4ff', stars: '#e0f1ff', heart: '#ff5fa2' }
+  };
+
+  // 粒子数量：想让画面更流畅可以调小，想更浓密可以调大（50k 是原版数值）
+  var TREE_POINTS   = 50000;   // 树（70% 螺旋灯带 + 30% 填充）
+  var GROUND_POINTS = 4000;    // 地面光环
+  var STAR_POINTS   = 1200;    // 空中星点
+  var HEART_POINTS  = 1000;    // 树顶爱心
+  var SNOW_POINTS   = 10;      // 前景大雪花
+  /* =============================================== */
+
+  var VW = 1600, VH = 900;                        // 逻辑画布尺寸，与原版窗口一致
+  var CAM_DIST = 13, CAM_HEIGHT = 6.0;            // 相机参数
+  var PITCH = -0.25, TREE_HEIGHT = 12.0;          // 俯视角、树高
+  var SPIN = 0.27;                                // 每秒旋转弧度（原版 0.0045/帧 ≈ 0.27/s）
+
+  var TAU = Math.PI * 2;
+  var rand = Math.random;
+  function uniform(a, b) { return a + rand() * (b - a); }
+  function randint(a, b) { return a + Math.floor(rand() * (b - a + 1)); }
+  function gauss(mu, sigma) {
+    var u = 0, v = 0;
+    while (u === 0) u = rand();
+    while (v === 0) v = rand();
+    return mu + sigma * Math.sqrt(-2 * Math.log(u)) * Math.cos(TAU * v);
+  }
+  // 打包成 0xAABBGGRR，方便直接写进 Uint32 像素缓冲
+  function pack(r, g, b) { return (0xFF000000 | (b << 16) | (g << 8) | r); }
+  function clampByte(v) { v = Math.round(v); return v < 0 ? 0 : (v > 255 ? 255 : v); }
+
+  // "#rrggbb" → [r, g, b]
+  function hexToRgb(h) {
+    var s = String(h || '').replace('#', '');
+    if (s.length === 3) s = s[0] + s[0] + s[1] + s[1] + s[2] + s[2];
+    var r = parseInt(s.substr(0, 2), 16), g = parseInt(s.substr(2, 2), 16), b = parseInt(s.substr(4, 2), 16);
+    if (isNaN(r) || isNaN(g) || isNaN(b)) return [255, 255, 255];   // 写错了就先按白色走，不会黑屏
+    return [r, g, b];
+  }
+  // 以色为基准，按亮度系数 k 出颜色（jit 是同色系的小抖动，让粒子有颗粒感）
+  function tint(rgb, k, jit) {
+    var j = jit || 0;
+    return pack(clampByte(rgb[0] * k + uniform(-j, j)),
+                clampByte(rgb[1] * k + uniform(-j, j)),
+                clampByte(rgb[2] * k + uniform(-j, j)));
+  }
+
+  // 当前主题对应的颜色表
+  var PAL = { tree: '#ffd6f2', light: '#ffffff', ground: '#c9d8ff', stars: '#e8f0ff', heart: '#ff5c9d' };
+  var TR = [0, 0, 0], LT = [0, 0, 0], GD = [0, 0, 0], ST = [0, 0, 0], HT = [0, 0, 0];
+  function applyPalette(name) {
+    PAL = (name === 'custom') ? CUSTOM_COLORS : (THEMES[name] || THEMES.pink);
+    TR = hexToRgb(PAL.tree);  LT = hexToRgb(PAL.light);
+    GD = hexToRgb(PAL.ground); ST = hexToRgb(PAL.stars); HT = hexToRgb(PAL.heart);
+  }
+  applyPalette(THEME);
+
+  /* ================= 生成场景（对应 tree.py 的采样逻辑） ================= */
+  function buildScene() {
+    var total = TREE_POINTS + GROUND_POINTS + STAR_POINTS + HEART_POINTS;
+    var X = new Float32Array(total), Y = new Float32Array(total),
+        Z = new Float32Array(total), C = new Uint32Array(total);
+    var n = 0;
+    function add(x, y, z, col) { X[n] = x; Y[n] = y; Z[n] = z; C[n] = col; n++; }
+
+    // 1) 圣诞树：70% 螺旋灯带
+    var spiralN = Math.floor(TREE_POINTS * 0.7), loops = 9, i, j;
+    for (i = 0; i < spiralN; i++) {
+      var u = rand(), h = Math.pow(u, 1.6);
+      var y = TREE_HEIGHT * h + 0.2;
+      var baseR = Math.pow(1 - h, 1.1) * 3.2;
+      var wave = Math.max(0, Math.sin((h * 5.8 + 0.15) * TAU));
+      baseR *= 1 + 0.65 * wave;
+      var t = u * loops * TAU;
+      var ang = t + uniform(-0.22, 0.22);
+      var r = baseR * uniform(0.85, 1.08);
+      var mid = Math.max(0.15, 1 - Math.abs(h - 0.55) * 1.5);
+      var lum = (0.82 + 0.26 * mid) * uniform(0.95, 1.06);          // 中段更亮
+      var col = rand() < 0.08 ? tint(LT, uniform(0.93, 1.02), 4)    // 8% 点缀更亮的小灯
+                              : tint(TR, lum, 9);
+      add(Math.cos(ang) * r, y, Math.sin(ang) * r, col);
+    }
+    // 30% 随机填充，让轮廓更蓬松
+    for (j = spiralN; j < TREE_POINTS; j++) {
+      var h2 = Math.pow(rand(), 1.9);
+      var y2 = TREE_HEIGHT * h2 + 0.2 + uniform(-0.08, 0.08);
+      var baseR2 = Math.pow(1 - h2, 1.1) * 4.3;
+      var wave2 = Math.max(0, Math.sin((h2 * 5.8 + 0.15) * TAU));
+      baseR2 *= 1 + 0.65 * wave2;
+      var r2 = baseR2 * Math.sqrt(rand());
+      var ang2 = rand() * TAU;
+      add(Math.cos(ang2) * r2 + uniform(-0.08, 0.08), y2,
+          Math.sin(ang2) * r2 + uniform(-0.08, 0.08),
+          tint(TR, uniform(0.88, 1.05), 8));
+    }
+
+    // 2) 地面光环（法阵盘子）
+    var rings = [4.6, 6.0, 7.4, 8.8, 10.2, 11.4];
+    for (i = 0; i < GROUND_POINTS; i++) {
+      var ring = rings[Math.floor(rand() * rings.length)];
+      var rr = gauss(ring, 0.3);
+      var th = rand() * TAU;
+      var k = rand() < 0.15 ? uniform(1.0, 1.08) : uniform(0.80, 0.98);
+      add(Math.cos(th) * rr, -0.25, Math.sin(th) * rr, tint(GD, k, 4));
+    }
+
+    // 3) 空中 3D 小亮点（随场景一起转）
+    for (i = 0; i < STAR_POINTS; i++) {
+      add(uniform(-18.0, 18.0), uniform(3.0, 18.0), uniform(-18.0, 18.0),
+          tint(ST, uniform(0.88, 1.02), 5));
+    }
+
+    // 4) 树顶 3D 爱心（心形隐式方程拒绝采样）
+    var scale = 0.9, topY = TREE_HEIGHT + 0.05, made = 0;
+    while (made < HEART_POINTS) {
+      var hx = uniform(-1.3, 1.3), hy = uniform(-1.4, 1.4);
+      var fv = Math.pow(hx * hx + hy * hy - 1.0, 3) - hx * hx * (hy * hy * hy);
+      if (fv <= 0.0) {
+        var fw = Math.max(0.35, 1.15 - 0.5 * Math.hypot(hx, hy));
+        var hg = Math.max(120, Math.min(255, Math.floor(130 * fw + 80)));
+        var hb = Math.max(120, Math.min(255, Math.floor(190 * fw + 70)));
+        add(hx * scale * 0.8, topY + (hy + 1.0) * scale * 0.5, uniform(-0.18, 0.18), pack(255, hg, hb));
+        made++;
+      }
+    }
+    return { X: X, Y: Y, Z: Z, C: C, n: total };
+  }
+
+  var scene = buildScene();
+  var X = scene.X, Y = scene.Y, Z = scene.Z, C = scene.C, N = scene.n;
+
+  // 备用配色：把 R / G 通道对调 → 由原版的偏粉白变成青绿色（按 G 键切换）
+  var swapRG = false;
+  var C2 = new Uint32Array(N);
+  (function () {
+    for (var i = 0; i < N; i++) {
+      var c = C[i], r = c & 0xFF, g = (c >> 8) & 0xFF;
+      C2[i] = (0xFF000000 | (((c >> 16) & 0xFF) << 16) | (r << 8) | g);
+    }
+  })();
+
+  /* ================= 离屏像素缓冲：逐点画实心圆点 ================= */
+  var buf = document.createElement('canvas');
+  buf.width = VW; buf.height = VH;
+  var bctx = buf.getContext('2d', { alpha: false });
+  var img = bctx.createImageData(VW, VH);
+  var u32 = new Uint32Array(img.data.buffer);
+  var NPIX = VW * VH;
+
+  // 预生成半径 0~4 的圆形像素偏移表（等价于 pygame.draw.circle）
+  var DISC = [];
+  (function () {
+    for (var r = 0; r <= 4; r++) {
+      var offs = [];
+      for (var dy = -r; dy <= r; dy++) {
+        for (var dx = -r; dx <= r; dx++) {
+          if (dx * dx + dy * dy <= r * r + r * 0.8) offs.push(dy * VW + dx);
+        }
+      }
+      DISC.push(offs);
+    }
+  })();
+
+  // 投影缓存 + 按深度分桶（替代 Python 里每帧的全量排序）
+  var sxA = new Int16Array(N), syA = new Int16Array(N),
+      szA = new Uint8Array(N), bkA = new Uint8Array(N);
+  var order = new Int32Array(N);
+  var NB = 200;
+  var bucketCount = new Int32Array(NB), cursor = new Int32Array(NB);
+
+  var cosP = Math.cos(PITCH), sinP = Math.sin(PITCH), focal = VH * 0.63;
+
+  function render(angle) {
+    u32.fill(0xFF000000);                       // 清屏（黑）
+    var ca = Math.cos(angle), sa = Math.sin(angle);
+    bucketCount.fill(0);
+    var m = 0, i, x, y, z, xz, zz, zp, yp, f, sx, sy, d, size, bk;
+
+    for (i = 0; i < N; i++) {
+      x = X[i]; y = Y[i]; z = Z[i];
+      xz = x * ca - z * sa;
+      zz = x * sa + z * ca;
+      zp = y * sinP + zz * cosP + CAM_DIST;
+      if (zp <= 0.1) continue;
+      yp = y * cosP - zz * sinP - CAM_HEIGHT;
+      f = focal / zp;
+      sx = Math.floor(VW * 0.5 + xz * f);
+      sy = Math.floor(VH * 0.5 - yp * f);
+      if (sx < 0 || sx >= VW || sy < 0 || sy >= VH) continue;
+      d = 3.6 - zp * 0.13;
+      size = d < 1 ? 1 : (d > 3 ? 3 : Math.floor(d));
+      bk = Math.floor(zp / 0.2);
+      if (bk < 0) bk = 0; else if (bk >= NB) bk = NB - 1;
+      sxA[m] = sx; syA[m] = sy; szA[m] = size; bkA[m] = bk;
+      bucketCount[bk]++;
+      m++;
+    }
+
+    // 计数排序：得到由远到近的画点顺序（画家算法，近处覆盖远处）
+    var acc = 0, b, k, q;
+    for (b = 0; b < NB; b++) { cursor[b] = acc; acc += bucketCount[b]; }
+    for (k = 0; k < m; k++) order[cursor[bkA[k]]++] = k;
+
+    var COLORS = swapRG ? C2 : C;
+    for (q = m - 1; q >= 0; q--) {
+      var idx = order[q];
+      var base = syA[idx] * VW + sxA[idx];
+      var col = COLORS[idx];
+      var offs = DISC[szA[idx]];
+      for (var o = 0; o < offs.length; o++) {
+        var p = base + offs[o];
+        if (p > -1 && p < NPIX) u32[p] = col;
+      }
+    }
+    bctx.putImageData(img, 0, 0);
+  }
+
+  /* ================= 前景 2D 大雪花 ================= */
+  var flakes = [];
+  function resetFlake(fl) {
+    fl.x = uniform(0, VW);
+    fl.y = uniform(-80, -10);
+    fl.r = uniform(10, 16);
+    fl.v = uniform(30, 45);
+    var travel = VH + 80 - fl.y;
+    fl.lifeMax = travel / fl.v;
+    fl.life = fl.lifeMax;
+  }
+  for (var s0 = 0; s0 < SNOW_POINTS; s0++) {
+    var fl0 = {};
+    resetFlake(fl0);
+    flakes.push(fl0);
+  }
+  function updateSnow(dt) {
+    for (var i = 0; i < flakes.length; i++) {
+      var fl = flakes[i];
+      fl.y += fl.v * dt;
+      fl.life -= dt;
+      if (fl.life <= 0 || fl.y > VH + 50) resetFlake(fl);
+    }
+  }
+  function drawSnow(c) {
+    for (var i = 0; i < flakes.length; i++) {
+      var fl = flakes[i];
+      if (fl.lifeMax <= 0) continue;
+      var phase = fl.life / fl.lifeMax;
+      var alpha = phase > 0.3 ? 255 : Math.floor(255 * (phase / 0.3));
+      if (alpha < 0) alpha = 0; else if (alpha > 255) alpha = 255;
+      var R = [fl.r * 1.3, fl.r * 1.0, fl.r * 0.75, fl.r * 0.55, fl.r * 0.45];
+      var A = [alpha / 20, alpha / 12, alpha / 6, alpha / 3, alpha];
+      for (var k = 0; k < 5; k++) {
+        c.beginPath();
+        c.fillStyle = 'rgba(255,255,255,' + Math.min(1, A[k] / 255) + ')';
+        c.arc(fl.x, fl.y, R[k], 0, TAU);
+        c.fill();
+      }
+    }
+  }
+
+  /* ================= 文字 ================= */
+  function drawText(c) {
+    c.save();
+    c.fillStyle = '#fff';
+    c.textBaseline = 'top';
+    c.font = '45px "Monotype Corsiva", "Segoe Script", "Brush Script MT", "Lucida Handwriting", cursive';
+    var y = VH / 3;
+    for (var i = 0; i < TEXT_LINES.length; i++) {
+      c.fillText(TEXT_LINES[i], 40, y);
+      y += 45 * 1.2 + 10;
+    }
+    c.restore();
+  }
+
+  /* ================= 画布自适应 ================= */
+  var canvas = document.getElementById('scene');
+  var ctx = canvas.getContext('2d');
+  var dpr = 1, cssW = 0, cssH = 0, scale = 1, ox = 0, oy = 0;
+
+  function resize() {
+    cssW = window.innerWidth; cssH = window.innerHeight;
+    dpr = Math.min(window.devicePixelRatio || 1, 2);
+    canvas.width = Math.round(cssW * dpr);
+    canvas.height = Math.round(cssH * dpr);
+    scale = Math.min(cssW / VW, cssH / VH);
+    ox = (cssW - VW * scale) / 2;
+    oy = (cssH - VH * scale) / 2;
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  /* ================= 主循环 ================= */
+  var angle = 0, paused = false, last = 0;
+  var dragging = false, dragX = 0, angleAtDrag = 0;
+
+  function tick(now) {
+    requestAnimationFrame(tick);
+    if (!last) last = now;
+    var dt = (now - last) / 1000;
+    last = now;
+    if (dt > 0.05) dt = 0.05;                 // 切后台回来不要跳帧
+
+    if (!dragging && !paused) angle += SPIN * dt;
+    updateSnow(dt);
+    render(angle);
+
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.fillStyle = '#000';
+    ctx.fillRect(0, 0, cssW, cssH);
+
+    ctx.setTransform(dpr * scale, 0, 0, dpr * scale, dpr * ox, dpr * oy);
+    ctx.drawImage(buf, 0, 0, VW, VH);
+    drawSnow(ctx);
+    drawText(ctx);
+  }
+  requestAnimationFrame(tick);
+
+  /* ================= 交互：拖拽旋转、空格暂停 ================= */
+  canvas.addEventListener('pointerdown', function (e) {
+    dragging = true; dragX = e.clientX; angleAtDrag = angle;
+    canvas.setPointerCapture && canvas.setPointerCapture(e.pointerId);
+  });
+  canvas.addEventListener('pointermove', function (e) {
+    if (!dragging) return;
+    angle = angleAtDrag + (e.clientX - dragX) * 0.006;
+  });
+  function endDrag() { if (dragging) { dragging = false; angleAtDrag = angle; } }
+  canvas.addEventListener('pointerup', endDrag);
+  canvas.addEventListener('pointercancel', endDrag);
+  canvas.addEventListener('pointerleave', endDrag);
+
+  window.addEventListener('keydown', function (e) {
+    if (e.code === 'Space') { e.preventDefault(); paused = !paused; }
+    if (e.code === 'KeyG') { swapRG = !swapRG; }          // 切换配色
+  });
+
+  document.addEventListener('visibilitychange', function () { last = 0; });
+
+  // 提示文字几秒后淡出
+  var hintEl = document.getElementById('hint');
+  setTimeout(function () { if (hintEl) hintEl.style.opacity = '0'; }, 5000);
+})();
+</script>
+</body>
+</html>
